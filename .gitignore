@@ -1,3 +1,4 @@
+cat > .gitignore << 'EOF'
 # Python
 __pycache__/
 *.py[cod]
@@ -6,8 +7,10 @@ __pycache__/
 .Python
 env/
 venv/
+*.pyc
+*.pyo
 
-# Project-specific
+# Temporary build files
 temp/
 product_images/
 final_video_frames/
@@ -15,10 +18,15 @@ video_slides/
 *.png
 *.jpg
 
-# Database (optional - include if small)
-# data/*.db
+# Database (regeneratable from scraping)
+products.db
+data/*.db-journal
 
-# OS
+# Videos (large files - keep sample only)
+output/videos/*.mp4
+!output/videos/sample_video.mp4
+
+# OS files
 .DS_Store
 Thumbs.db
 desktop.ini
@@ -31,3 +39,12 @@ desktop.ini
 
 # Logs
 *.log
+
+# Environment variables
+.env
+.env.local
+
+# One-time migration scripts
+fix_paths.py
+organize_project.py
+EOF

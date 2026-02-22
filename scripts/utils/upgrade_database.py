@@ -1,105 +1,117 @@
 import sqlite3
 
-def upgrade_database():
-    """Add category management to database"""
-    
-    conn = sqlite3.connect('data/products.db')
-    cursor = conn.cursor()
-    
-    # 1. CATEGORIES TABLE (master list)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS categories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            category_name TEXT UNIQUE,
-            parent_category TEXT,
-            jumia_url TEXT,
-            created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    
-    # 2. CATEGORY SYNONYMS (handles variations)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS category_synonyms (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            synonym TEXT UNIQUE,
-            maps_to_category TEXT,
-            FOREIGN KEY (maps_to_category) REFERENCES categories(category_name)
-        )
-    ''')
-    
-    # 3. Add category column to products table (if not exists)
-    try:
-        cursor.execute('''
-            ALTER TABLE products 
-            ADD COLUMN category TEXT
-        ''')
-        print("✅ Added category column to products table")
-    except sqlite3.OperationalError:
-        print("⚠️  Category column already exists")
-    
-    # 4. Add jumia_category column (raw category from Jumia)
-    try:
-        cursor.execute('''
-            ALTER TABLE products 
-            ADD COLUMN jumia_category TEXT
-        ''')
-        print("✅ Added jumia_category column")
-    except sqlite3.OperationalError:
-        print("⚠️  jumia_category column already exists")
-    
-    # 5. Pre-populate common categories
-    categories = [
-        ('Smartphones', 'Electronics', 'https://www.jumia.co.ke/smartphones/'),
-        ('Laptops', 'Electronics', 'https://www.jumia.co.ke/laptops/'),
-        ('Tablets', 'Electronics', 'https://www.jumia.co.ke/tablets/'),
-        ('TVs', 'Electronics', 'https://www.jumia.co.ke/televisions/'),
-        ('Fashion-Men', 'Fashion', 'https://www.jumia.co.ke/mens-fashion/'),
-        ('Fashion-Women', 'Fashion', 'https://www.jumia.co.ke/womens-fashion/'),
-        ('Home-Kitchen', 'Home', 'https://www.jumia.co.ke/home-kitchen/'),
-    ]
-    
-    for cat_name, parent, url in categories:
-        try:
-            cursor.execute('''
-                INSERT INTO categories (category_name, parent_category, jumia_url)
-                VALUES (?, ?, ?)
-            ''', (cat_name, parent, url))
-        except sqlite3.IntegrityError:
-            pass  # Category already exists
-    
-    # 6. Pre-populate synonyms (handles variations)
-    synonyms = [
-        ('smartphones', 'Smartphones'),
-        ('mobile phones', 'Smartphones'),
-        ('android phones', 'Smartphones'),
-        ('phones', 'Smartphones'),
-        ('laptop', 'Laptops'),
-        ('notebook', 'Laptops'),
-        ('laptops & computers', 'Laptops'),
-        ('tablet', 'Tablets'),
-        ('ipad', 'Tablets'),
-    ]
-    
-    for synonym, maps_to in synonyms:
-        try:
-            cursor.execute('''
-                INSERT INTO category_synonyms (synonym, maps_to_category)
-                VALUES (?, ?)
-            ''', (synonym.lower(), maps_to))
-        except sqlite3.IntegrityError:
-            pass
-    
-    conn.commit()
-    conn.close()
-    
-    print("\n" + "=" * 80)
-    print("✅ DATABASE UPGRADED!")
-    print("=" * 80)
-    print("Added:")
-    print("  ✓ Categories table (master category list)")
-    print("  ✓ Category synonyms (handles variations)")
-    print("  ✓ Product categorization (links products to categories)")
-    print("=" * 80)
+print("🔧 Upgrading database schema to production version...\n")
 
-if __name__ == "__main__":
-    upgrade_database()
+conn = sqlite3.connect('data/products.db')
+cursor = conn.cursor()
+
+upgrades_done = 0
+
+# Add missing columns to products table
+columns_to_add = [
+    ('user_search_term', 'TEXT'),
+    ('jumia_category', 'TEXT'),
+    ('video_generated', 'BOOLEAN DEFAULT 0'),
+    ('video_path', 'TEXT'),
+    ('link_active', 'BOOLEAN DEFAULT 1'),
+    ('link_checked_date', 'TIMESTAMP')
+]
+
+for column_name, column_type in columns_to_add:
+    try:
+        cursor.execute(f'ALTER TABLE products ADD COLUMN {column_name} {column_type}')
+        print(f"✅ Added column: products.{column_name}")
+        upgrades_done += 1
+    except sqlite3.OperationalError as e:
+        if 'duplicate column name' in str(e).lower():
+            print(f"⏭️  Column already exists: products.{column_name}")
+        else:
+            print(f"⚠️  Error adding {column_name}: {e}")
+
+# Create downloaded_images table
+try:
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS downloaded_images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER,
+            image_path TEXT,
+            image_order INTEGER,
+            file_size INTEGER,
+            download_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (product_id) REFERENCES products(id)
+        )
+    ''')
+    print("✅ Created table: downloaded_images")
+    upgrades_done += 1
+except Exception as e:
+    print(f"⚠️  Error creating downloaded_images: {e}")
+
+# Create videos table
+try:
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS videos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT,
+            search_term TEXT,
+            price_min INTEGER,
+            price_max INTEGER,
+            product_count INTEGER,
+            frame_count INTEGER,
+            duration_seconds INTEGER,
+            video_path TEXT,
+            file_size_mb REAL,
+            created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            youtube_uploaded BOOLEAN DEFAULT 0,
+            youtube_video_id TEXT
+        )
+    ''')
+    print("✅ Created table: videos")
+    upgrades_done += 1
+except Exception as e:
+    print(f"⚠️  Error creating videos: {e}")
+
+# Create video_products junction table
+try:
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS video_products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            video_id INTEGER,
+            product_id INTEGER,
+            position INTEGER,
+            FOREIGN KEY (video_id) REFERENCES videos(id),
+            FOREIGN KEY (product_id) REFERENCES products(id)
+        )
+    ''')
+    print("✅ Created table: video_products")
+    upgrades_done += 1
+except Exception as e:
+    print(f"⚠️  Error creating video_products: {e}")
+
+# Create failed_searches log table
+try:
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS failed_searches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            search_term TEXT,
+            min_price INTEGER,
+            max_price INTEGER,
+            reason TEXT,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    print("✅ Created table: failed_searches")
+    upgrades_done += 1
+except Exception as e:
+    print(f"⚠️  Error creating failed_searches: {e}")
+
+conn.commit()
+conn.close()
+
+print(f"\n{'=' * 80}")
+print(f"✅ DATABASE UPGRADED! {upgrades_done} changes applied")
+print(f"{'=' * 80}")
+print("\nNew capabilities unlocked:")
+print("  ✓ Track user search terms")
+print("  ✓ Track downloaded images")
+print("  ✓ Track generated videos")
+print("  ✓ Log failed searches for analytics")
