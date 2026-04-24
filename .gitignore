@@ -1,50 +1,40 @@
-cat > .gitignore << 'EOF'
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-venv/
+```gitignore
+# Compiled Python files
 *.pyc
-*.pyo
-
-# Temporary build files
-temp/
-product_images/
-final_video_frames/
-video_slides/
-*.png
-*.jpg
-
-# Database (regeneratable from scraping)
-products.db
-data/*.db-journal
-
-# Videos (large files - keep sample only)
-output/videos/*.mp4
-!output/videos/sample_video.mp4
-
-# OS files
-.DS_Store
-Thumbs.db
-desktop.ini
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
+__pycache__/
 
 # Logs
 *.log
 
-# Environment variables
+# Environment files
 .env
 .env.local
+*.env.*
 
-# One-time migration scripts
-fix_paths.py
-organize_project.py
-EOF
+# Coverage reports
+.coverage
+coverage/
+htmlcov/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Build and distribution directories
+build/
+dist/
+*.egg-info/
+
+# Temporary files
+*.tmp
+*.swp
+
+# IDE specific
+.vscode/
+.idea/
+
+# Testing
+.pytest_cache/
+.mypy_cache/
+```

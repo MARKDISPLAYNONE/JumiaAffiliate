@@ -3,6 +3,27 @@ from bs4 import BeautifulSoup
 import sqlite3
 from datetime import datetime
 import time
+import sys
+from pathlib import Path
+
+# Add parent directory to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from config import (
+    REQUEST_TIMEOUT, MAX_RETRIES, RETRY_DELAY, USER_AGENT,
+    DATABASE_PATH, DB_TIMEOUT, MIN_PRODUCTS_FOR_VIDEO, DANGEROUS_SQL_CHARS
+)
+from utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+def get_db_connection():
+    """Get database connection with proper settings"""
+    conn = sqlite3.connect(DATABASE_PATH, timeout=DB_TIMEOUT)
+    conn.row_factory = sqlite3.Row
+    return conn
+
 
 def scrape_jumia_search(search_term, min_price, max_price):
     """
@@ -17,8 +38,15 @@ def scrape_jumia_search(search_term, min_price, max_price):
         dict with scraping results or None if failed
     """
     
-    print(f"🔍 Searching Jumia for: '{search_term}'")
-    print(f"💰 Price range: KSh {min_price:,} - KSh {max_price:,}\n")
+    logger.info(f"Searching Jumia for: '{search_term}'")
+    logger.info(f"Price range: KSh {min_price:,} - KSh {max_price:,}")
+    
+    # Validate search term for SQL injection
+    search_upper = search_term.upper()
+    for char in DANGEROUS_SQL_CHARS:
+        if char in search_upper:
+            logger.error(f"Invalid character/keyword in search: {char}")
+            return None
     
     # Build Jumia search URL
     base_url = "https://www.jumia.co.ke/catalog/"
@@ -29,29 +57,40 @@ def scrape_jumia_search(search_term, min_price, max_price):
         params += f"&price={min_price}-{max_price}"
     
     url = base_url + params
-    print(f"📡 URL: {url}\n")
+    logger.info(f"URL: {url}")
     
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-    }
+    headers = {'User-Agent': USER_AGENT}
     
     start_time = time.time()
     
+    # Retry logic for web requests
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            response.raise_for_status()
+            break
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"Request attempt {attempt + 1}/{MAX_RETRIES} failed: {e}")
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(RETRY_DELAY * (attempt + 1))
+            else:
+                logger.error(f"All {MAX_RETRIES} request attempts failed")
+                return None
+    
+    soup = BeautifulSoup(response.content, 'html.parser')
+    
+    # Find products
+    product_cards = soup.find_all('article', class_='prd')
+    
+    logger.info(f"Found {len(product_cards)} products on page")
+    
+    if len(product_cards) == 0:
+        logger.warning("No products found. Try different search terms or price range.")
+        return None
+    
+    # Connect to database using context manager
     try:
-        response = requests.get(url, headers=headers, timeout=15)
-        soup = BeautifulSoup(response.content, 'html.parser')
-        
-        # Find products
-        product_cards = soup.find_all('article', class_='prd')
-        
-        print(f"📊 Found {len(product_cards)} products on page\n")
-        
-        if len(product_cards) == 0:
-            print("⚠️  No products found. Try different search terms or price range.")
-            return None
-        
-        # Connect to database
-        conn = sqlite3.connect('data/products.db')
+        conn = get_db_connection()
         cursor = conn.cursor()
         
         new_products = 0
@@ -74,7 +113,8 @@ def scrape_jumia_search(search_term, min_price, max_price):
                         price_text = price_tag.text.strip().replace('KSh ', '').replace(',', '')
                         try:
                             price = int(price_text)
-                        except:
+                        except ValueError:
+                            logger.warning(f"Could not parse price: {price_text}")
                             price = 0
                     else:
                         price = 0
@@ -85,7 +125,7 @@ def scrape_jumia_search(search_term, min_price, max_price):
                     
                     valid_products += 1
                     
-                    # Check if product exists
+                    # Check if product exists - using parameterized query (safe from SQL injection)
                     cursor.execute('SELECT current_price FROM products WHERE product_url = ?', (link,))
                     existing = cursor.fetchone()
                     
@@ -104,7 +144,7 @@ def scrape_jumia_search(search_term, min_price, max_price):
                                 VALUES (?, ?, ?)
                             ''', (link, price, datetime.now()))
                             price_changes += 1
-                            print(f"💰 Price change: {name[:40]}... {old_price} → {price}")
+                            logger.info(f"Price change: {name[:40]}... {old_price} → {price}")
                     else:
                         cursor.execute('''
                             INSERT INTO products 
@@ -120,19 +160,16 @@ def scrape_jumia_search(search_term, min_price, max_price):
                         new_products += 1
                     
                     if i % 20 == 0:
-                        print(f"✅ Processed {i}/{len(product_cards)}...")
+                        logger.info(f"Processed {i}/{len(product_cards)}...")
                         
             except Exception as e:
-                print(f"❌ Error on product #{i}: {e}")
+                logger.error(f"Error processing product #{i}: {e}")
         
         conn.commit()
-        conn.close()
-        
-        elapsed = time.time() - start_time
         
         # Check if we have enough valid products
-        if valid_products < 3:
-            print(f"\n⚠️  Only {valid_products} products in price range (need 3+)")
+        if valid_products < MIN_PRODUCTS_FOR_VIDEO:
+            logger.warning(f"Only {valid_products} products in price range (need {MIN_PRODUCTS_FOR_VIDEO}+)")
             
             # Get actual price range
             all_prices = []
@@ -142,26 +179,28 @@ def scrape_jumia_search(search_term, min_price, max_price):
                     try:
                         price_text = price_tag.text.strip().replace('KSh ', '').replace(',', '')
                         all_prices.append(int(price_text))
-                    except:
+                    except (ValueError, AttributeError):
                         pass
             
             if all_prices:
                 actual_min = min(all_prices)
                 actual_max = max(all_prices)
-                print(f"💡 Actual price range for '{search_term}': KSh {actual_min:,} - {actual_max:,}")
+                logger.info(f"Actual price range for '{search_term}': KSh {actual_min:,} - {actual_max:,}")
             
             return None
         
+        elapsed = time.time() - start_time
+        
         # Summary
-        print(f"\n{'=' * 80}")
-        print("📊 SCRAPE COMPLETE")
-        print(f"{'=' * 80}")
-        print(f"✨ New products: {new_products}")
-        print(f"🔄 Updated products: {updated_products}")
-        print(f"💰 Price changes: {price_changes}")
-        print(f"📦 Valid in price range: {valid_products}")
-        print(f"⏱️  Time: {elapsed:.2f} seconds")
-        print(f"{'=' * 80}")
+        logger.info("=" * 80)
+        logger.info("SCRAPE COMPLETE")
+        logger.info("=" * 80)
+        logger.info(f"New products: {new_products}")
+        logger.info(f"Updated products: {updated_products}")
+        logger.info(f"Price changes: {price_changes}")
+        logger.info(f"Valid in price range: {valid_products}")
+        logger.info(f"Time: {elapsed:.2f} seconds")
+        logger.info("=" * 80)
         
         return {
             'new': new_products,
@@ -170,9 +209,12 @@ def scrape_jumia_search(search_term, min_price, max_price):
             'total_found': valid_products
         }
         
-    except Exception as e:
-        print(f"❌ Fatal error: {e}")
+    except sqlite3.Error as e:
+        logger.error(f"Database error: {e}")
         return None
+    finally:
+        if conn:
+            conn.close()
 
 
 if __name__ == "__main__":

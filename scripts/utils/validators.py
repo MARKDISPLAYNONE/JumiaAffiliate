@@ -1,3 +1,20 @@
+"""
+Input validation utilities for Jumia Video Automation System
+"""
+
+import sys
+from pathlib import Path
+
+# Add parent directory to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from config import (
+    DANGEROUS_SQL_CHARS, MIN_SEARCH_LENGTH, MAX_SEARCH_LENGTH,
+    MAX_PRICE_LIMIT, MIN_PRICE_RANGE_DIFFERENCE,
+    DEFAULT_SUGGESTED_MIN, DEFAULT_SUGGESTED_MAX, CATEGORY_PRICE_GUIDES
+)
+
+
 def validate_search_input(search_term, min_price, max_price):
     """
     Validate user input before processing
@@ -10,10 +27,10 @@ def validate_search_input(search_term, min_price, max_price):
     # Validate search term
     if not search_term:
         errors.append("Search term is required")
-    elif len(search_term.strip()) < 2:
-        errors.append("Search term too short (minimum 2 characters)")
-    elif len(search_term) > 100:
-        errors.append("Search term too long (maximum 100 characters)")
+    elif len(search_term.strip()) < MIN_SEARCH_LENGTH:
+        errors.append(f"Search term too short (minimum {MIN_SEARCH_LENGTH} characters)")
+    elif len(search_term) > MAX_SEARCH_LENGTH:
+        errors.append(f"Search term too long (maximum {MAX_SEARCH_LENGTH} characters)")
     
     # Validate prices
     if min_price is None or max_price is None:
@@ -24,15 +41,14 @@ def validate_search_input(search_term, min_price, max_price):
         errors.append("Maximum price cannot be negative")
     elif min_price > max_price:
         errors.append(f"Min price (KSh {min_price:,}) cannot exceed max price (KSh {max_price:,})")
-    elif max_price > 10000000:  # 10 million
-        errors.append("Maximum price unrealistic (limit: KSh 10,000,000)")
-    elif max_price - min_price < 100:
-        errors.append("Price range too narrow (minimum KSh 100 difference)")
+    elif max_price > MAX_PRICE_LIMIT:
+        errors.append(f"Maximum price unrealistic (limit: KSh {MAX_PRICE_LIMIT:,})")
+    elif max_price - min_price < MIN_PRICE_RANGE_DIFFERENCE:
+        errors.append(f"Price range too narrow (minimum KSh {MIN_PRICE_RANGE_DIFFERENCE:,} difference)")
     
     # Sanitize search term (prevent SQL injection attempts)
-    dangerous_chars = [';', '--', '/*', '*/', 'DROP', 'DELETE', 'UPDATE']
     search_upper = search_term.upper()
-    for char in dangerous_chars:
+    for char in DANGEROUS_SQL_CHARS:
         if char in search_upper:
             errors.append(f"Invalid character/keyword in search: {char}")
             break
@@ -50,23 +66,9 @@ def suggest_price_range(search_term):
         dict with suggested min/max prices
     """
     
-    # Common category price ranges (from Jumia data)
-    price_guides = {
-        'phone': (5000, 50000),
-        'laptop': (20000, 100000),
-        'tv': (10000, 80000),
-        'shoes': (1000, 10000),
-        'shirt': (500, 5000),
-        'skirt': (500, 5000),
-        'dress': (800, 8000),
-        'watch': (1000, 20000),
-        'headphone': (500, 15000),
-        'speaker': (1000, 30000)
-    }
-    
     search_lower = search_term.lower()
     
-    for keyword, (min_p, max_p) in price_guides.items():
+    for keyword, (min_p, max_p) in CATEGORY_PRICE_GUIDES.items():
         if keyword in search_lower:
             return {
                 'suggested_min': min_p,
@@ -76,8 +78,8 @@ def suggest_price_range(search_term):
     
     # Default suggestion
     return {
-        'suggested_min': 1000,
-        'suggested_max': 20000,
+        'suggested_min': DEFAULT_SUGGESTED_MIN,
+        'suggested_max': DEFAULT_SUGGESTED_MAX,
         'reason': "General product range"
     }
 
