@@ -3,41 +3,76 @@ import sqlite3
 import requests
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from scripts.utils.rate_limiter import RateLimiter
+import sys
+from pathlib import Path
 import time
 
+# Add parent directory to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from config import (
+    RATE_LIMIT_MIN_DELAY, RATE_LIMIT_MAX_DELAY, RATE_LIMIT_MAX_PER_MINUTE,
+    MAX_IMAGES_PER_PRODUCT, IMAGE_DOWNLOAD_TIMEOUT, THREAD_POOL_MAX_WORKERS,
+    DATABASE_PATH, DB_TIMEOUT, MIN_IMAGES_REQUIRED
+)
+from utils.logger import get_logger
+from utils.rate_limiter import RateLimiter
+
+logger = get_logger(__name__)
+
 # Global rate limiter (shared across threads)
-limiter = RateLimiter(min_delay=1, max_delay=2, max_per_minute=15)
+limiter = RateLimiter(min_delay=RATE_LIMIT_MIN_DELAY, max_delay=RATE_LIMIT_MAX_DELAY, max_per_minute=RATE_LIMIT_MAX_PER_MINUTE)
+
+
+def get_db_connection():
+    """Get database connection with proper settings"""
+    conn = sqlite3.connect(DATABASE_PATH, timeout=DB_TIMEOUT)
+    return conn
+
 
 def download_single_image(img_url, save_path):
     """Download one image with error handling"""
     try:
         limiter.wait()  # Rate limit
-        response = requests.get(img_url, timeout=10)
+        response = requests.get(img_url, timeout=IMAGE_DOWNLOAD_TIMEOUT)
         
         if response.status_code == 200:
+            # Validate image content
+            if len(response.content) < 1024:  # Less than 1KB is suspicious
+                logger.warning(f"Image too small: {img_url}")
+                return False, 0
+            
             with open(save_path, 'wb') as f:
                 f.write(response.content)
             
             file_size = len(response.content)
             return True, file_size
         else:
+            logger.warning(f"Failed to download {img_url}: HTTP {response.status_code}")
             return False, 0
-    except Exception as e:
-        print(f"    ⚠️  Failed: {e}")
+    except requests.exceptions.Timeout:
+        logger.error(f"Timeout downloading {img_url}")
         return False, 0
+    except requests.exceptions.RequestException as e:
+        logger.error(f"Failed to download {img_url}: {e}")
+        return False, 0
+    except IOError as e:
+        logger.error(f"Failed to save image {save_path}: {e}")
+        return False, 0
+
 
 def download_product_images(product_id, product_url, product_name):
     """Download all images for one product (parallel)"""
     
-    print(f"📱 {product_name[:50]}...")
+    logger.info(f"Downloading images for: {product_name[:50]}...")
     
+    conn = None
     try:
         # Visit product page
         limiter.wait()
         response = requests.get(product_url, headers={
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }, timeout=10)
+        }, timeout=IMAGE_DOWNLOAD_TIMEOUT)
         
         soup = BeautifulSoup(response.content, 'html.parser')
         
@@ -45,7 +80,7 @@ def download_product_images(product_id, product_url, product_name):
         img_tags = soup.find_all('img', {'alt': lambda x: x and 'product_image' in x})
         
         if not img_tags:
-            print(f"  ❌ No images found\n")
+            logger.warning(f"No images found for product {product_id}")
             return 0
         
         # Prepare download tasks
@@ -53,7 +88,7 @@ def download_product_images(product_id, product_url, product_name):
         os.makedirs(product_folder, exist_ok=True)
         
         download_tasks = []
-        for i, img_tag in enumerate(img_tags[:4], 1):  # Max 4 images
+        for i, img_tag in enumerate(img_tags[:MAX_IMAGES_PER_PRODUCT], 1):  # Max 4 images
             img_url = img_tag.get('data-src')
             if img_url and 'product' in img_url:
                 # Get HD version
@@ -62,14 +97,14 @@ def download_product_images(product_id, product_url, product_name):
                 download_tasks.append((img_url_hd, save_path, i))
         
         if not download_tasks:
-            print(f"  ❌ No valid image URLs\n")
+            logger.warning(f"No valid image URLs for product {product_id}")
             return 0
         
         # Download in parallel (max 4 at once)
         downloaded = 0
         total_size = 0
         
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=THREAD_POOL_MAX_WORKERS) as executor:
             futures = {
                 executor.submit(download_single_image, url, path): order 
                 for url, path, order in download_tasks
@@ -80,77 +115,95 @@ def download_product_images(product_id, product_url, product_name):
                 success, file_size = future.result()
                 
                 if success:
-                    print(f"  ✅ Image {order}: {file_size/1024:.1f} KB")
+                    logger.info(f"  Image {order}: {file_size/1024:.1f} KB")
                     downloaded += 1
                     total_size += file_size
                     
                     # Log in database
-                    conn = sqlite3.connect('data/products.db')
-                    cursor = conn.cursor()
-                    cursor.execute('''
-                        INSERT INTO downloaded_images (product_id, image_path, image_order, file_size)
-                        VALUES (?, ?, ?, ?)
-                    ''', (product_id, f'{product_folder}/image_{order}.jpg', order, file_size))
-                    conn.commit()
-                    conn.close()
+                    try:
+                        conn = get_db_connection()
+                        cursor = conn.cursor()
+                        cursor.execute('''
+                            INSERT INTO downloaded_images (product_id, image_path, image_order, file_size)
+                            VALUES (?, ?, ?, ?)
+                        ''', (product_id, f'{product_folder}/image_{order}.jpg', order, file_size))
+                        conn.commit()
+                    except sqlite3.Error as e:
+                        logger.error(f"Database error logging image: {e}")
+                    finally:
+                        if conn:
+                            conn.close()
+                            conn = None
         
-        print(f"  📊 Total: {downloaded} images ({total_size/1024:.1f} KB)\n")
+        logger.info(f"Total: {downloaded} images ({total_size/1024:.1f} KB)")
         return downloaded
         
     except Exception as e:
-        print(f"  ❌ Error: {e}\n")
+        logger.error(f"Error downloading images for product {product_id}: {e}")
         return 0
+    finally:
+        if conn:
+            conn.close()
+
 
 def download_all_images(search_term, min_price, max_price, limit=5):
     """Download images for products matching search criteria"""
     
-    print(f"🖼️  Downloading images for '{search_term}' (KSh {min_price:,} - {max_price:,})\n")
+    logger.info(f"Downloading images for '{search_term}' (KSh {min_price:,} - {max_price:,})")
     
-    # Get products that need images
-    conn = sqlite3.connect('data/products.db')
-    cursor = conn.cursor()
-    
-    cursor.execute('''
-        SELECT DISTINCT p.id, p.product_url, p.name
-        FROM products p
-        LEFT JOIN downloaded_images di ON p.id = di.product_id
-        WHERE p.user_search_term = ?
-          AND p.current_price BETWEEN ? AND ?
-          AND di.id IS NULL
-        LIMIT ?
-    ''', (search_term, min_price, max_price, limit))
-    
-    products = cursor.fetchall()
-    conn.close()
-    
-    if not products:
-        print("⚠️  No products need images (already downloaded or no products found)\n")
-        return {'downloaded': 0, 'total': 0}
-    
-    print(f"📊 Found {len(products)} products needing images\n")
-    
-    start_time = time.time()
-    total_downloaded = 0
-    
-    for product_id, url, name in products:
-        downloaded = download_product_images(product_id, url, name)
-        total_downloaded += downloaded
-    
-    elapsed = time.time() - start_time
-    
-    print("=" * 80)
-    print("📊 DOWNLOAD COMPLETE")
-    print("=" * 80)
-    print(f"✅ Products processed: {len(products)}")
-    print(f"✅ Total images: {total_downloaded}")
-    print(f"⏱️  Time: {elapsed:.1f}s")
-    print("=" * 80)
-    
-    return {
-        'downloaded': total_downloaded,
-        'products': len(products),
-        'time': elapsed
-    }
+    conn = None
+    try:
+        # Get products that need images
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            SELECT DISTINCT p.id, p.product_url, p.name
+            FROM products p
+            LEFT JOIN downloaded_images di ON p.id = di.product_id
+            WHERE p.user_search_term = ?
+              AND p.current_price BETWEEN ? AND ?
+              AND di.id IS NULL
+            LIMIT ?
+        ''', (search_term, min_price, max_price, limit))
+        
+        products = cursor.fetchall()
+        
+        if not products:
+            logger.warning("No products need images (already downloaded or no products found)")
+            return {'downloaded': 0, 'total': 0}
+        
+        logger.info(f"Found {len(products)} products needing images")
+        
+        start_time = time.time()
+        total_downloaded = 0
+        
+        for product_id, url, name in products:
+            downloaded = download_product_images(product_id, url, name)
+            total_downloaded += downloaded
+        
+        elapsed = time.time() - start_time
+        
+        logger.info("=" * 80)
+        logger.info("DOWNLOAD COMPLETE")
+        logger.info("=" * 80)
+        logger.info(f"Products processed: {len(products)}")
+        logger.info(f"Total images: {total_downloaded}")
+        logger.info(f"Time: {elapsed:.1f}s")
+        logger.info("=" * 80)
+        
+        return {
+            'downloaded': total_downloaded,
+            'products': len(products),
+            'time': elapsed
+        }
+        
+    except sqlite3.Error as e:
+        logger.error(f"Database error: {e}")
+        return {'downloaded': 0, 'total': 0, 'error': str(e)}
+    finally:
+        if conn:
+            conn.close()
 
 # Test
 if __name__ == "__main__":
